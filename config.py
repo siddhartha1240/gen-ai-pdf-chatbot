@@ -98,14 +98,16 @@ class Settings:
     llm_model: str = "gemini-3.5-flash-lite"
     embedding_model: str = "gemini-embedding-001"
     temperature: float = 0.2
-    chunk_size: int = 1000
-    chunk_overlap: int = 200
+    chunk_size: int = 1200
+    chunk_overlap: int = 150
+    embedding_batch_size: int = 20
+    embedding_batch_delay_seconds: float = 1.5
     retrieval_k: int = 4
     similarity_threshold: float = 0.35
     collection_name: str = "pdf_documents"
     data_dir: Path = DATA_DIR
     chroma_db_dir: Path = CHROMA_DB_DIR
-    max_file_size_mb: int = 25
+    max_file_size_mb: int = 50
     max_files_per_upload: int = 10
 
 

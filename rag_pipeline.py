@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import re
+import time
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
-from typing import Iterable, List, Optional, Protocol
+from typing import Callable, Iterable, List, Optional, Protocol
 
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
@@ -304,12 +305,94 @@ def _build_chunk_id(chunk: Document) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """Return True when an exception indicates a 429 / quota / rate-limit error."""
+    raw = str(exc).lower()
+    return any(token in raw for token in ("429", "resource_exhausted", "rate limit", "quota"))
+
+
+def _is_daily_or_zero_quota_error(exc: Exception) -> bool:
+    """Return True when retrying after a short wait will not help (daily or zero quota)."""
+    raw = str(exc).lower()
+    return any(token in raw for token in ("perday", "per_day", "daily", "limit: 0"))
+
+
+def _parse_retry_delay_seconds(exc: Exception, default_seconds: float = 25.0) -> float:
+    """Extract suggested retry delay from a Gemini 429 message if present."""
+    raw = str(exc)
+    match = re.search(r"retry(?:_delay| in)\D+(\d+(?:\.\d+)?)\s*s", raw, flags=re.IGNORECASE)
+    if match:
+        parsed = float(match.group(1))
+        return max(5.0, min(parsed + 2.0, 65.0))
+    return default_seconds
+
+
+def _filter_new_chunks(
+    vector_store: Chroma,
+    chunks: List[Document],
+    chunk_ids: List[str],
+) -> tuple[List[Document], List[str]]:
+    """Skip chunks already present in ChromaDB so re-uploads do not waste quota."""
+    existing_ids: set[str] = set()
+    try:
+        for start in range(0, len(chunk_ids), 200):
+            batch_ids = chunk_ids[start : start + 200]
+            result = vector_store._collection.get(ids=batch_ids, include=[])
+            existing_ids.update(result.get("ids") or [])
+    except Exception:
+        return chunks, chunk_ids
+
+    new_chunks: List[Document] = []
+    new_ids: List[str] = []
+    seen_new_ids: set[str] = set()
+    for chunk, chunk_id in zip(chunks, chunk_ids):
+        if chunk_id not in existing_ids and chunk_id not in seen_new_ids:
+            seen_new_ids.add(chunk_id)
+            new_chunks.append(chunk)
+            new_ids.append(chunk_id)
+    return new_chunks, new_ids
+
+
+def _add_batch_with_retry(
+    vector_store: Chroma,
+    batch_chunks: List[Document],
+    batch_ids: List[str],
+    batch_num: int,
+    total_batches: int,
+    progress_callback: Optional[Callable[[str], None]] = None,
+    max_retries: int = 2,
+) -> None:
+    """Embed and store a single batch with automatic backoff on per-minute 429 limits."""
+    for attempt in range(max_retries + 1):
+        try:
+            vector_store.add_documents(documents=batch_chunks, ids=batch_ids)
+            return
+        except Exception as exc:
+            if "chromadb" in str(exc).lower() or "sqlite" in str(exc).lower():
+                raise VectorStoreError(f"ChromaDB storage error: {exc}") from exc
+
+            if _is_rate_limit_error(exc) and not _is_daily_or_zero_quota_error(exc) and attempt < max_retries:
+                wait_seconds = _parse_retry_delay_seconds(exc, default_seconds=25.0)
+                if progress_callback:
+                    progress_callback(
+                        f"Gemini free-tier rate limit reached on batch {batch_num}/{total_batches}. "
+                        f"Waiting {int(wait_seconds)}s before resuming..."
+                    )
+                time.sleep(wait_seconds)
+                continue
+
+            raise EmbeddingGenerationError(
+                _classify_api_error(exc, "embedding generation & vector indexing")
+            ) from exc
+
+
 def index_uploaded_pdfs(
     uploaded_files: Iterable[UploadedFileLike],
     settings: Settings,
     replace_existing: bool = False,
+    progress_callback: Optional[Callable[[str], None]] = None,
 ) -> IngestionResult:
-    """Process uploaded PDFs, generate embeddings, and store them in ChromaDB."""
+    """Process uploaded PDFs in rate-limit-friendly batches and store them in ChromaDB."""
     files = list(uploaded_files)
     if not files:
         raise PDFValidationError("Please upload at least one PDF file before processing.")
@@ -359,15 +442,40 @@ def index_uploaded_pdfs(
                     pass
 
     chunk_ids = [_build_chunk_id(chunk) for chunk in chunks]
+    chunks_to_embed, ids_to_embed = _filter_new_chunks(vector_store, chunks, chunk_ids)
 
-    try:
-        vector_store.add_documents(documents=chunks, ids=chunk_ids)
-    except Exception as exc:
-        err_msg = _classify_api_error(exc, "embedding generation & vector indexing")
-        # Distinguish ChromaDB storage failures vs Gemini API failures
-        if "chromadb" in str(exc).lower() or "sqlite" in str(exc).lower():
-            raise VectorStoreError(f"ChromaDB storage error: {exc}") from exc
-        raise EmbeddingGenerationError(err_msg) from exc
+    if chunks_to_embed:
+        batch_size = max(1, settings.embedding_batch_size)
+        total_batches = (len(chunks_to_embed) + batch_size - 1) // batch_size
+
+        for batch_index in range(total_batches):
+            start = batch_index * batch_size
+            end = min(start + batch_size, len(chunks_to_embed))
+            batch_num = batch_index + 1
+
+            if progress_callback:
+                progress_callback(
+                    f"Embedding batch {batch_num}/{total_batches} "
+                    f"({end}/{len(chunks_to_embed)} new chunks)..."
+                )
+
+            _add_batch_with_retry(
+                vector_store=vector_store,
+                batch_chunks=chunks_to_embed[start:end],
+                batch_ids=ids_to_embed[start:end],
+                batch_num=batch_num,
+                total_batches=total_batches,
+                progress_callback=progress_callback,
+            )
+
+            # Gentle pacing between batches on large PDFs to stay below free-tier 30k TPM
+            if batch_num < total_batches:
+                pause_seconds = (
+                    10.0 if total_batches >= 5 else settings.embedding_batch_delay_seconds
+                )
+                time.sleep(pause_seconds)
+    elif progress_callback:
+        progress_callback("All document chunks are already indexed in ChromaDB.")
 
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     for safe_name, file_bytes in validated_uploads:

@@ -434,7 +434,7 @@ def render_sidebar(
             type=["pdf"],
             accept_multiple_files=True,
             key=f"pdf_uploader_{st.session_state.uploader_key}",
-            help="Upload one or more text-based PDFs (up to 25 MB each).",
+            help="Upload one or more text-based PDFs (up to 50 MB each).",
         )
 
         replace_existing = st.checkbox(
@@ -455,11 +455,15 @@ def render_sidebar(
                 try:
                     st.write("1. Validating and extracting text from PDFs...")
                     st.write("2. Splitting pages into overlapping chunks...")
-                    st.write("3. Generating Gemini embeddings & storing in ChromaDB...")
+                    progress_placeholder = st.empty()
+                    progress_placeholder.write(
+                        "3. Generating Gemini embeddings & storing in ChromaDB..."
+                    )
                     result = index_uploaded_pdfs(
                         uploaded_files=uploaded_files,
                         settings=settings,
                         replace_existing=replace_existing,
+                        progress_callback=lambda msg: progress_placeholder.write(f"3. {msg}"),
                     )
                     st.session_state.last_processed_files = result.processed_files
                     status.update(label="Documents indexed successfully!", state="complete")
